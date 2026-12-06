@@ -104,7 +104,8 @@ button,select{font:inherit;color:inherit}
     <div class="row"><label for="fov">Campo visivo fotocamera (lato lungo)</label><input type="range" id="fov" min="40" max="100" step="1"><output id="fovO"></output></div>
     <div class="row"><label for="offset">Correzione bussola</label><input type="range" id="offset" min="-180" max="180" step="1"><output id="offsetO"></output></div>
     <div class="row"><label for="offsetV">Correzione orizzonte</label><input type="range" id="offsetV" min="-15" max="15" step="0.5"><output id="offsetVO"></output></div>
-    <div class="row"><label for="occl">Nascondi vette coperte</label><input type="checkbox" id="occl"></div>
+    <div class="row"><label for="occl">Solo vette visibili da qui</label><input type="checkbox" id="occl"></div>
+    <div class="row"><label for="sky">Linea dell'orizzonte sulla fotocamera</label><input type="checkbox" id="sky"></div>
     <div class="row"><label for="manual">Ruota a mano (trascina)</label><input type="checkbox" id="manual"></div>
     <button class="btn main" id="closeSet">Fatto</button>
   </div>
@@ -146,7 +147,7 @@ const cv=$('#view'),ctx=cv.getContext('2d'),vid=$('#cam');
 // Le correzioni bussola salvate con la versione precedente includevano la declinazione: si azzerano.
 const cfg0=load('vetta-cfg')||{};
 if(cfg0.v!==2){delete cfg0.fov;cfg0.offset=0}
-const cfg=Object.assign({radius:50,camFov:65,offset:0,offsetV:0,occl:true},cfg0,{v:2});
+const cfg=Object.assign({radius:50,camFov:65,offset:0,offsetV:0,occl:true,sky:true},cfg0,{v:2});
 const S={lat:null,lon:null,acc:null,gpsAlt:null,ground:null,heading:null,pitch:0,lastH:null,decl:0,
   mode:'cam',manual:false,cal:0,calPeak:null,proj:null,roll:0,tf:null,raw:null,all:[],peaks:[],placed:[],sel:null,hf:55,status:''};
 let stream=null,hx=null,hy=null,hasAbs=false;
@@ -164,7 +165,7 @@ function angDiff(a,b){return ((a-b+540)%360)-180}
 function card(b){return ['N','NE','E','SE','S','SO','O','NO'][Math.round(b/45)%8]}
 function km(m){return m<1000?Math.round(m)+' m':(m/1000).toLocaleString('it-IT',{maximumFractionDigits:1})+' km'}
 function parseEle(s){const v=parseFloat(String(s).replace(',','.'));return isFinite(v)?v:null}
-function obsAlt(){return (S.ground??S.gpsAlt??0)+1.6}
+function obsAlt(){return (S.ground??DEM.obs??S.gpsAlt??0)+1.6}
 
 /* ---------- orientamento ---------- */
 function onOri(e,src){
@@ -208,7 +209,7 @@ async function onPos(p){
   const moved=S.lat==null||dist(S.lat,S.lon,lat,lon)>1500;
   S.lat=lat;S.lon=lon;S.acc=acc;
   if(alt!=null&&aa!=null&&aa<25)S.gpsAlt=alt;
-  if(moved){loadPeaks();fetchGround().then(recompute);fetchDecl()}
+  if(moved){loadPeaks();fetchGround().then(recompute);fetchDecl();loadDEM()}
 }
 // la bussola del telefono indica il nord magnetico: serve la declinazione per il nord geografico
 async function fetchDecl(){
@@ -243,30 +244,128 @@ async function loadPeaks(){
       els=j.elements.map(n=>[n.lat,n.lon,n.tags.name,parseEle(n.tags.ele)]).filter(x=>x[3]!=null);break;
     }catch(e){}
   }
-  if(!els)return; // restano le vette incorporate
+  if(!els){S.osmFail=true;return} // restano le vette incorporate
+  S.osmFail=false;
   save('vetta-peaks',{t:Date.now(),lat:S.lat,lon:S.lon,r:cfg.radius,e:els});
   S.raw=mergePeaks(els,APUANE);recompute();
 }
-// i dati OSM hanno la precedenza; le vette incorporate si aggiungono se mancano
+// con i dati OSM si usano solo quelli; le vette incorporate (segnate con true) servono solo senza rete
 function mergePeaks(osm,emb){
-  const out=osm.slice();
-  for(const e of emb)if(!osm.some(o=>dist(o[0],o[1],e[0],e[1])<800))out.push(e);
-  return out;
+  return osm.length?osm.slice():emb.map(e=>[...e,true]);
+}
+// una vetta incorporata è attendibile solo se il terreno attorno alle sue coordinate arriva vicino alla sua quota
+function embeddedOk(la,lo,ele){
+  let best=-1e9;
+  for(let dy=-2;dy<=2;dy++)for(let dx=-2;dx<=2;dx++){const v=demAt(la+dy*.001,lo+dx*.0014);if(v!=null&&v>best)best=v}
+  return best<-1e8||ele-best<300;
+}
+/* ---------- terreno: modello digitale delle quote (tessere Terrarium, ~30–220 m per pixel) ---------- */
+// DEM.e è un mosaico di tessere 256×256; quota = R*256 + G + B/256 − 32768
+const DEM={ok:false,loading:false,z:0,x0:0,y0:0,w:0,h:0,e:null,mpp:100,obs:null,lat:null,lon:null,r:0};
+const demZoom=()=>cfg.radius<=25?11:cfg.radius<=50?10:9;
+const lon2x=(lon,z)=>(lon+180)/360*2**z;
+const lat2y=(lat,z)=>{const r=lat*toR;return (1-Math.log(Math.tan(r)+1/Math.cos(r))/Math.PI)/2*2**z};
+async function loadTile(z,x,y){
+  const r=await fetch(`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`);
+  if(!r.ok)throw new Error(r.status);
+  const bmp=await createImageBitmap(await r.blob(),{colorSpaceConversion:'none',premultiplyAlpha:'none'});
+  const c=document.createElement('canvas');c.width=c.height=256;
+  const g=c.getContext('2d',{willReadFrequently:true});g.drawImage(bmp,0,0);
+  return g.getImageData(0,0,256,256).data;
+}
+async function loadDEM(){
+  if(DEM.loading)return;
+  const lat=S.lat,lon=S.lon,z=demZoom(),R=cfg.radius*1000+3000;
+  if(DEM.ok&&DEM.z===z&&DEM.r>=cfg.radius&&dist(DEM.lat,DEM.lon,lat,lon)<1500)return;
+  DEM.loading=true;
+  try{
+    const dLa=R/111320,dLo=R/(111320*Math.cos(lat*toR));
+    const x0=Math.floor(lon2x(lon-dLo,z)),x1=Math.floor(lon2x(lon+dLo,z));
+    const y0=Math.floor(lat2y(lat+dLa,z)),y1=Math.floor(lat2y(lat-dLa,z));
+    const w=(x1-x0+1)*256,h=(y1-y0+1)*256,e=new Float32Array(w*h).fill(NaN);
+    const jobs=[];
+    for(let ty=y0;ty<=y1;ty++)for(let tx=x0;tx<=x1;tx++)jobs.push([tx,ty]);
+    let failed=0;
+    await Promise.all(jobs.map(async([tx,ty])=>{
+      try{const d=await loadTile(z,tx,ty),ox=(tx-x0)*256,oy=(ty-y0)*256;
+        for(let j=0;j<256;j++)for(let i=0;i<256;i++){const k=(j*256+i)*4;e[(oy+j)*w+ox+i]=d[k]*256+d[k+1]+d[k+2]/256-32768}
+      }catch(err){failed++}
+    }));
+    if(failed===jobs.length)throw new Error('tessere');
+    Object.assign(DEM,{ok:true,z,x0,y0,w,h,e,lat,lon,r:cfg.radius,mpp:40075016*Math.cos(lat*toR)/(256*2**z)});
+    DEM.obs=demAt(lat,lon);
+    DEM.fail=false;recompute();
+  }catch(err){DEM.fail=true}
+  finally{DEM.loading=false}
+}
+// coordinate pixel nel mosaico
+const demPx=(lat,lon)=>[lon2x(lon,DEM.z)*256-DEM.x0*256-.5,lat2y(lat,DEM.z)*256-DEM.y0*256-.5];
+function demBil(fx,fy){
+  const ix=Math.floor(fx),iy=Math.floor(fy);if(ix<0||iy<0||ix>=DEM.w-1||iy>=DEM.h-1)return NaN;
+  const ax=fx-ix,ay=fy-iy,e=DEM.e,k=iy*DEM.w+ix;
+  return (e[k]*(1-ax)+e[k+1]*ax)*(1-ay)+(e[k+DEM.w]*(1-ax)+e[k+DEM.w+1]*ax)*ay;
+}
+function demAt(lat,lon){const v=demBil(...demPx(lat,lon));return isFinite(v)?v:null}
+// la cima è visibile se nessun punto del terreno lungo la linea di vista sta sopra la retta occhio–cima
+function lineOfSight(h0,o,la,lo,ele,D){
+  const [px,py]=demPx(la,lo),n=Math.ceil(Math.hypot(px-o[0],py-o[1])/0.75);
+  const k=(1-REFR)/(2*EARTH),slope=(ele-h0-D*D*k)/D;
+  const near=Math.max(150,1.5*DEM.mpp),far=Math.max(300,2.5*DEM.mpp); // il DEM smussa cime e punto di osservazione
+  for(let i=1;i<n;i++){
+    const t=i/n,d=t*D;if(d<near||D-d<far)continue;
+    const h=demBil(o[0]+(px-o[0])*t,o[1]+(py-o[1])*t); // NaN (dato mancante) non copre nulla
+    if(h-d*d*k>h0+slope*d+10)return false;
+  }
+  return true;
+}
+// profilo dell'orizzonte: per ogni direzione l'angolo di elevazione del terreno più alto visto da qui.
+// Si calcola per fasce di distanza crescente (crinali vicini → lontani); l'ultima fascia è l'orizzonte vero.
+const SKY_N=1440,SKY_FR=[.08,.16,.3,.5,.75,1];
+function computeSky(h0){
+  const o=demPx(S.lat,S.lon),R=cfg.radius*1000,k=(1-REFR)/(2*EARTH);
+  const stepPx=.75,step=stepPx*DEM.mpp,j0=Math.ceil(Math.max(150,1.5*DEM.mpp)/step),lim=SKY_FR.map(f=>f*R);
+  const bands=SKY_FR.map(()=>new Float32Array(SKY_N));
+  for(let i=0;i<SKY_N;i++){
+    const a=i*360/SKY_N*toR,dx=Math.sin(a)*stepPx,dy=-Math.cos(a)*stepPx; // Mercatore: il nord della griglia è il nord vero
+    let best=-Infinity,b=0;
+    for(let j=j0;;j++){
+      const d=j*step;
+      while(b<lim.length&&d>lim[b])bands[b++][i]=best===-Infinity?NaN:Math.atan(best)*toD;
+      if(b>=lim.length)break;
+      const h=demBil(o[0]+dx*j,o[1]+dy*j);
+      if(h===h){const t=(h-h0-d*d*k)/d;if(t>best)best=t}
+    }
+  }
+  return bands;
+}
+function skyAt(band,az){
+  const f=((az%360)+360)%360/360*SKY_N,i=Math.floor(f),t=f-i;
+  return band[i%SKY_N]*(1-t)+band[(i+1)%SKY_N]*t;
 }
 function recompute(){
   if(!S.raw||S.lat==null)return;
   const h0=obsAlt();
   const list=[];
-  for(const [la,lo,name,ele] of S.raw){
+  for(const [la,lo,name,ele,emb] of S.raw){
     const d=dist(S.lat,S.lon,la,lo);if(d<150||d>cfg.radius*1000)continue;
+    if(emb&&DEM.ok&&!embeddedOk(la,lo,ele))continue; // coordinate sbagliate: meglio non mostrarla
     const drop=d*d/(2*EARTH)*(1-REFR); // curvatura terrestre e rifrazione
-    list.push({name,ele,d,b:bearing(S.lat,S.lon,la,lo),el:Math.atan2(ele-h0-drop,d)*toD,hidden:false});
+    list.push({name,ele,d,la,lo,b:bearing(S.lat,S.lon,la,lo),el:Math.atan2(ele-h0-drop,d)*toD,hidden:false});
   }
   list.sort((a,b)=>a.d-b.d);
-  // occlusione approssimata: ogni vetta più vicina è un cono con pendenza angolare SLOPE
-  for(let i=0;i<list.length;i++){const p=list[i];
-    for(let j=0;j<i;j++){const q=list[j];const db=Math.abs(angDiff(p.b,q.b));
-      if(db<12&&p.el<q.el-SLOPE*db-0.05){p.hidden=true;break}}}
+  if(DEM.ok&&dist(DEM.lat,DEM.lon,S.lat,S.lon)<3000){
+    // visibilità reale sul terreno; occhio mai sotto il DEM, che altrimenti coprirebbe tutto
+    const hv=Math.max(h0,(DEM.obs??-1e4)+1.6),o=demPx(S.lat,S.lon);
+    for(const p of list)p.hidden=!lineOfSight(hv,o,p.la,p.lo,p.ele,p.d);
+    const key=[S.lat,S.lon,hv,cfg.radius,DEM.e.length].join();
+    if(S.skyKey!==key){S.sky=computeSky(hv);S.skyKey=key}
+  }else{
+    S.sky=null;S.skyKey=null;
+    // in attesa del terreno: ogni vetta più vicina è un cono con pendenza angolare SLOPE
+    for(let i=0;i<list.length;i++){const p=list[i];
+      for(let j=0;j<i;j++){const q=list[j];const db=Math.abs(angDiff(p.b,q.b));
+        if(db<12&&p.el<q.el-SLOPE*db-0.05){p.hidden=true;break}}}
+  }
   S.all=list;S.peaks=cfg.occl?list.filter(p=>!p.hidden):list;
 }
 
@@ -331,6 +430,17 @@ function draw(){
       ctx.beginPath();ctx.moveTo(h[0]-cr*D,h[1]-sr*D);ctx.lineTo(h[0]+cr*D,h[1]+sr*D);ctx.stroke();ctx.setLineDash([])}
     const hl=(stripY-topY)/2;
     ctx.strokeStyle='rgba(255,255,255,.25)';ctx.beginPath();ctx.moveTo(W/2+sr*hl,H/2-cr*hl);ctx.lineTo(W/2-sr*hl,H/2+cr*hl);ctx.stroke();
+    // linea dell'orizzonte calcolata dal terreno: deve combaciare con il profilo dei monti nell'immagine
+    if(S.sky&&cfg.sky){
+      const band=S.sky[S.sky.length-1];let pen=false;ctx.beginPath();
+      for(let dt=-hf/2-4;dt<=hf/2+4;dt+=.2){
+        const el=skyAt(band,head+dt),pt=isFinite(el)?proj(dt,el):null;
+        if(!pt){pen=false;continue}
+        if(pen)ctx.lineTo(pt[0],pt[1]);else ctx.moveTo(pt[0],pt[1]);pen=true;
+      }
+      ctx.lineJoin='round';ctx.strokeStyle='rgba(10,16,24,.6)';ctx.lineWidth=4;ctx.stroke();
+      ctx.strokeStyle='rgba(255,226,110,.95)';ctx.lineWidth=1.6;ctx.stroke();
+    }
   }
   S.hf=hf;
 
@@ -386,6 +496,16 @@ function drawLandscape(W,H,head,hf,xOf,yOf,horizon,stripY,pxPerDegY){
   const m=Math.max(W,H);ctx.fillStyle=sky;ctx.fillRect(-m,-m,W+2*m,horizon+m);
   ctx.fillStyle='#1b2836';ctx.fillRect(-m,horizon,W+2*m,H-horizon+m);
   const R=cfg.radius*1000;
+  if(S.sky){ // panorama reale: crinali dal più lontano al più vicino, i lontani più chiari
+    for(let b=S.sky.length-1;b>=0;b--){
+      const band=S.sky[b],t=SKY_FR[b];
+      ctx.fillStyle=`rgb(${Math.round(40+t*95)},${Math.round(56+t*100)},${Math.round(78+t*100)})`;
+      ctx.beginPath();ctx.moveTo(-m,H+m);
+      for(let dt=-hf/2-2;dt<=hf/2+2;dt+=.25){const el=skyAt(band,head+dt);ctx.lineTo(xOf(dt),isFinite(el)?yOf(el):horizon)}
+      ctx.lineTo(W+m,H+m);ctx.closePath();ctx.fill();
+    }
+    return;
+  }
   for(let i=S.all.length-1;i>=0;i--){ // dal più lontano al più vicino
     const p=S.all[i],dt=angDiff(p.b,head);if(Math.abs(dt)>hf/2+25)continue;
     const x=xOf(dt),y=yOf(p.el),h=horizon-y;if(h<=0)continue;
@@ -465,7 +585,10 @@ setInterval(()=>{
   if(S.status&&!S.raw)parts.push(S.status);
   if(S.acc!=null)parts.push('GPS ±'+Math.round(S.acc)+' m');
   if(S.lat!=null)parts.push('quota '+Math.round(obsAlt())+' m');
-  if(S.raw)parts.push(S.peaks.length+' vette');
+  if(S.raw)parts.push(S.peaks.length+(cfg.occl?' vette visibili':' vette'));
+  if(S.osmFail)parts.push('OpenStreetMap non raggiungibile: solo vette incorporate');
+  if(DEM.loading)parts.push('carico il terreno…');
+  else if(DEM.fail)parts.push('terreno non disponibile: visibilità approssimata');
   if(S.manual)parts.push('rotazione a mano');
   $('#status').textContent=parts.join(' · ')||'In attesa';
 },500);
@@ -476,11 +599,12 @@ function bindSettings(){
   r.value=cfg.radius;f.value=cfg.camFov;o.value=cfg.offset;ov.value=cfg.offsetV;oc.checked=cfg.occl;
   const out=window.syncSettings=()=>{o.value=cfg.offset;ov.value=cfg.offsetV;$('#fovO').textContent=cfg.camFov+'°';$('#offsetO').textContent=(cfg.offset>0?'+':'')+cfg.offset+'°';
     $('#offsetVO').textContent=(cfg.offsetV>0?'+':'')+cfg.offsetV+'°'};out();
-  r.onchange=()=>{cfg.radius=+r.value;save('vetta-cfg',cfg);if(S.lat!=null){S.raw=null;loadPeaks()}};
+  r.onchange=()=>{cfg.radius=+r.value;save('vetta-cfg',cfg);if(S.lat!=null){S.raw=null;loadPeaks();loadDEM()}};
   f.oninput=()=>{cfg.camFov=+f.value;out();save('vetta-cfg',cfg)};
   o.oninput=()=>{cfg.offset=+o.value;out();save('vetta-cfg',cfg)};
   ov.oninput=()=>{cfg.offsetV=+ov.value;out();save('vetta-cfg',cfg)};
   oc.onchange=()=>{cfg.occl=oc.checked;save('vetta-cfg',cfg);recompute()};
+  const sk=$('#sky');sk.checked=cfg.sky;sk.onchange=()=>{cfg.sky=sk.checked;save('vetta-cfg',cfg)};
   mn.onchange=()=>{S.manual=mn.checked};
   $('#setBtn').onclick=()=>{mn.checked=S.manual;$('#settings').hidden=false};
   $('#closeSet').onclick=()=>$('#settings').hidden=true;
