@@ -56,6 +56,16 @@ button,select{font:inherit;color:inherit}
 .row output{min-width:44px;text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}
 #toast{position:fixed;left:50%;transform:translateX(-50%);top:calc(env(safe-area-inset-top,0px) + 70px);background:var(--panel);padding:10px 14px;border-radius:10px;font-size:14px;z-index:8;max-width:90%;text-align:center}
 #toast[hidden]{display:none}
+#safe{position:fixed;inset:0;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);visibility:hidden;pointer-events:none}
+#top,#info{padding-left:max(10px,env(safe-area-inset-left,0px));padding-right:max(10px,env(safe-area-inset-right,0px))}
+/* orizzontale su telefono: barre più sottili per lasciare spazio al panorama */
+@media (orientation:landscape) and (max-height:520px){
+  #top{padding-top:calc(env(safe-area-inset-top,0px) + 2px);padding-bottom:2px}
+  .ib{width:34px;height:34px;font-size:18px}
+  #info{min-height:0;padding-top:6px;padding-bottom:calc(env(safe-area-inset-bottom,0px) + 6px);display:flex;align-items:baseline;gap:14px}
+  #infoName{font-size:20px;white-space:nowrap}
+  #infoSub{font-size:13px;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+}
 </style>
 </head>
 <body>
@@ -76,6 +86,7 @@ button,select{font:inherit;color:inherit}
 </footer>
 
 <div id="toast" hidden></div>
+<div id="safe"></div>
 
 <div id="start">
   <div class="sheet">
@@ -90,7 +101,7 @@ button,select{font:inherit;color:inherit}
   <div class="sheet">
     <div class="row"><label for="radius">Raggio di ricerca</label>
       <select id="radius"><option value="25">25 km</option><option value="50">50 km</option><option value="100">100 km</option><option value="150">150 km</option></select></div>
-    <div class="row"><label for="fov">Campo visivo fotocamera</label><input type="range" id="fov" min="30" max="90" step="1"><output id="fovO"></output></div>
+    <div class="row"><label for="fov">Campo visivo fotocamera (lato lungo)</label><input type="range" id="fov" min="40" max="100" step="1"><output id="fovO"></output></div>
     <div class="row"><label for="offset">Correzione bussola</label><input type="range" id="offset" min="-180" max="180" step="1"><output id="offsetO"></output></div>
     <div class="row"><label for="offsetV">Correzione orizzonte</label><input type="range" id="offsetV" min="-15" max="15" step="0.5"><output id="offsetVO"></output></div>
     <div class="row"><label for="occl">Nascondi vette coperte</label><input type="checkbox" id="occl"></div>
@@ -120,14 +131,23 @@ const APUANE=[
 [44.0119,10.3300,'Monte Procinto',1177],[43.9925,10.2958,'Monte Gabberi',1109],
 [44.0658,10.1031,'Monte Brugiana',974]
 ];
-let L={top:60,strip:500};
-function layout(){L.top=$('#top').getBoundingClientRect().bottom+8;L.strip=$('#info').getBoundingClientRect().top-30}
+// margini occupati (coordinate della pagina): intestazione, riquadro in basso, notch laterali
+let L={hdr:60,ftr:80,sl:0,sr:0};
+function layout(){
+  L.hdr=$('#top').getBoundingClientRect().bottom;
+  L.ftr=innerHeight-$('#info').getBoundingClientRect().top;
+  const cs=getComputedStyle($('#safe'));L.sl=parseFloat(cs.paddingLeft)||0;L.sr=parseFloat(cs.paddingRight)||0;
+}
 addEventListener('resize',layout);
 addEventListener('orientationchange',()=>setTimeout(layout,300));
 const cv=$('#view'),ctx=cv.getContext('2d'),vid=$('#cam');
 
-const cfg=Object.assign({radius:50,fov:55,offset:0,offsetV:0,occl:true},load('vetta-cfg')||{});
-const S={lat:null,lon:null,acc:null,gpsAlt:null,ground:null,heading:null,pitch:0,lastH:null,
+// v2: campo visivo riferito al lato lungo della fotocamera e declinazione magnetica automatica.
+// Le correzioni bussola salvate con la versione precedente includevano la declinazione: si azzerano.
+const cfg0=load('vetta-cfg')||{};
+if(cfg0.v!==2){delete cfg0.fov;cfg0.offset=0}
+const cfg=Object.assign({radius:50,camFov:65,offset:0,offsetV:0,occl:true},cfg0,{v:2});
+const S={lat:null,lon:null,acc:null,gpsAlt:null,ground:null,heading:null,pitch:0,lastH:null,decl:0,
   mode:'cam',manual:false,cal:0,calPeak:null,proj:null,roll:0,tf:null,raw:null,all:[],peaks:[],placed:[],sel:null,hf:55,status:''};
 let stream=null,hx=null,hy=null,hasAbs=false;
 
@@ -188,7 +208,22 @@ async function onPos(p){
   const moved=S.lat==null||dist(S.lat,S.lon,lat,lon)>1500;
   S.lat=lat;S.lon=lon;S.acc=acc;
   if(alt!=null&&aa!=null&&aa<25)S.gpsAlt=alt;
-  if(moved){loadPeaks();fetchGround().then(recompute)}
+  if(moved){loadPeaks();fetchGround().then(recompute);fetchDecl()}
+}
+// la bussola del telefono indica il nord magnetico: serve la declinazione per il nord geografico
+async function fetchDecl(){
+  const c=load('vetta-decl');
+  if(c&&Date.now()-c.t<180*864e5&&dist(c.lat,c.lon,S.lat,S.lon)<50000){S.decl=c.d;return}
+  try{
+    const day=new Date().toISOString().slice(0,10);
+    const r=await fetch(`https://geomag.bgs.ac.uk/web_service/GMModels/wmm/2025/?latitude=${S.lat.toFixed(2)}&longitude=${S.lon.toFixed(2)}&altitude=0&date=${day}&format=json`);
+    const v=(await r.json())['geomagnetic-field-model-result']['field-value'].declination.value;
+    if(!isFinite(v))throw new Error('decl');
+    S.decl=v;save('vetta-decl',{t:Date.now(),lat:S.lat,lon:S.lon,d:v});
+  }catch(e){
+    if(c)S.decl=c.d;
+    else if(S.lat>36&&S.lat<47.5&&S.lon>6&&S.lon<19)S.decl=3.5; // valore medio per l'Italia
+  }
 }
 async function fetchGround(){
   try{const r=await fetch(`https://api.open-meteo.com/v1/elevation?latitude=${S.lat}&longitude=${S.lon}`);
@@ -249,59 +284,79 @@ function setMode(m){
 }
 
 /* ---------- disegno ---------- */
+let Q=0; // quarti di giro dell'interfaccia rispetto alla pagina (0, 1, 2, 3)
+// distanza focale dell'immagine a schermo in px CSS: dal campo visivo della fotocamera
+// (lato lungo del fotogramma) e dal ritaglio di object-fit:cover
+function focalPx(W0,H0){
+  const t=Math.tan(cfg.camFov/2*toR),vw=vid.videoWidth,vh=vid.videoHeight;
+  if(!vw||!vh)return Math.max(W0,H0)/2/t;
+  return Math.max(vw,vh)/2/t*Math.max(W0/vw,H0/vh);
+}
 function draw(){
   const dpr=devicePixelRatio||1,W0=innerWidth,H0=innerHeight;
   if(cv.width!==Math.round(W0*dpr)||cv.height!==Math.round(H0*dpr)){cv.width=Math.round(W0*dpr);cv.height=Math.round(H0*dpr)}
   ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,W0,H0);
   const low=S.mode==='low';
-  // rotazione dello schermo rispetto all'orizzonte: compensa anche se la pagina non ruota
+  // l'interfaccia sta sempre in verticale o in orizzontale (multipli di 90°, con isteresi);
+  // con la fotocamera il piccolo rollio residuo sposta solo i punti delle vette, mai le scritte
   const sa=screen.orientation?.angle??window.orientation??0;
-  let r=angDiff(S.roll,sa);
-  const q=Math.round(r/90);if(low)r=q*90; // senza fotocamera basta allinearsi a 90°
-  const swap=Math.abs(q)%2===1,W=swap?H0:W0,H=swap?W0:H0;
-  ctx.translate(W0/2,H0/2);ctx.rotate(r*toR);ctx.translate(-W/2,-H/2);
-  S.tf={W0,H0,W,H,r};
-  const head=((S.heading??0)+cfg.offset+360)%360;
-  // cfg.fov è riferito al lato corto dello schermo: in orizzontale il campo si allarga
-  const land=W>H;
-  const hf=low?(land?120:80):(land?2*Math.atan(Math.tan(cfg.fov/2*toR)*W/H)*toD:cfg.fov);S.hf=hf;
-  const topY=q===0?L.top:12,stripY=q===0?L.strip:H-40;
+  const r=angDiff(S.roll,sa);
+  if(Math.abs(angDiff(r,Q*90))>55)Q=(Math.round(r/90)+4)%4;
+  const rot=Q*90,rr=low?0:angDiff(r,rot);
+  const swap=Q%2===1,W=swap?H0:W0,H=swap?W0:H0;
+  ctx.translate(W0/2,H0/2);ctx.rotate(rot*toR);ctx.translate(-W/2,-H/2);
+  S.tf={W0,H0,W,H,r:rot};
+  // area libera da intestazione, riquadro in basso e notch, riportata nel riferimento ruotato
+  const m=[L.hdr,L.sr,L.ftr,L.sl]; // alto, destra, basso, sinistra (pagina)
+  const fT=m[Q],fR=m[(Q+1)%4],fB=m[(Q+2)%4],fL=m[(Q+3)%4];
+  const topY=Math.max(12,fT+8),stripY=H-Math.max(40,fB+30),xMin=fL+4,xMax=W-fR-4;
+  const head=((S.heading??0)+S.decl+cfg.offset+360)%360;
 
-  let xOf,yOf,horizon;
+  let hf,xOf,proj;
   if(low){
-    const ppd=W/hf,ex=3;horizon=topY+(stripY-topY)*0.72;S.proj={low:true,W,H,ppd,head};
-    xOf=dt=>W/2+dt*ppd; yOf=el=>horizon-el*ppd*ex;
-    drawLandscape(W,H,head,hf,xOf,yOf,horizon,stripY,ppd*ex);
+    hf=W>H?120:80;
+    const ppd=W/hf,ex=3,horizon=topY+(stripY-topY)*0.72;S.proj={low:true,W,H,ppd,head};
+    xOf=dt=>W/2+dt*ppd;
+    proj=(dt,el)=>[xOf(dt),Math.max(topY+44,horizon-el*ppd*ex)];
+    drawLandscape(W,H,head,hf,xOf,el=>horizon-el*ppd*ex,horizon,stripY,ppd*ex);
   }else{
-    const tH=Math.tan(hf/2*toR),tV=tH*H/W,pitch=S.pitch+cfg.offsetV;S.proj={low:false,W,H,tH,tV,head,pitch};
-    xOf=dt=>Math.abs(dt)>80?NaN:W/2+Math.tan(dt*toR)/tH*W/2;
-    yOf=el=>H/2-Math.tan((el-pitch)*toR)/tV*H/2;
-    horizon=yOf(0);
-    ctx.setLineDash([6,6]);ctx.strokeStyle='rgba(255,255,255,.35)';ctx.lineWidth=1;
-    ctx.beginPath();ctx.moveTo(0,horizon);ctx.lineTo(W,horizon);ctx.stroke();ctx.setLineDash([]);
-    ctx.strokeStyle='rgba(255,255,255,.25)';ctx.beginPath();ctx.moveTo(W/2,topY);ctx.lineTo(W/2,stripY);ctx.stroke();
+    const F=focalPx(W0,H0),pitch=S.pitch+cfg.offsetV,cr=Math.cos(rr*toR),sr=Math.sin(rr*toR);
+    hf=2*Math.atan(W/2/F)*toD;S.proj={low:false,W,H,F,rr,head,pitch};
+    xOf=dt=>Math.abs(dt)>80?NaN:W/2+Math.tan(dt*toR)*F;
+    proj=(dt,el)=>{if(Math.abs(dt)>80||Math.abs(el-pitch)>80)return null;
+      const x=Math.tan(dt*toR)*F,y=-Math.tan((el-pitch)*toR)*F;return [W/2+x*cr-y*sr,H/2+x*sr+y*cr]};
+    // orizzonte e asse centrale seguono l'inclinazione reale dell'immagine
+    const h=proj(0,0),D=W+H;
+    if(h){ctx.setLineDash([6,6]);ctx.strokeStyle='rgba(255,255,255,.35)';ctx.lineWidth=1;
+      ctx.beginPath();ctx.moveTo(h[0]-cr*D,h[1]-sr*D);ctx.lineTo(h[0]+cr*D,h[1]+sr*D);ctx.stroke();ctx.setLineDash([])}
+    const hl=(stripY-topY)/2;
+    ctx.strokeStyle='rgba(255,255,255,.25)';ctx.beginPath();ctx.moveTo(W/2+sr*hl,H/2-cr*hl);ctx.lineTo(W/2-sr*hl,H/2+cr*hl);ctx.stroke();
   }
+  S.hf=hf;
 
-  // vette nel campo visivo
+  // vette nel campo visivo (solo quelle che cadono nell'area libera)
   const vis=[];
-  for(const p of S.peaks){const dt=angDiff(p.b,head);if(Math.abs(dt)>hf/2+2)continue;
-    const x=xOf(dt),y=yOf(p.el);if(!isFinite(x))continue;vis.push({p,dt,x,y})}
+  for(const p of S.peaks){const dt=angDiff(p.b,head);if(Math.abs(dt)>hf/2+30)continue;
+    const pt=proj(dt,p.el);if(!pt)continue;const [x,y]=pt;
+    if(x<xMin||x>xMax||y<topY||y>stripY)continue;vis.push({p,dt,x,y})}
   vis.sort((a,b)=>b.p.ele-a.p.ele);
 
-  // posizionamento etichette su righe senza sovrapposizioni
+  // posizionamento etichette su righe senza sovrapposizioni, sempre dentro lo schermo
   const rowH=38,rows=[],placed=[];
   // le righe partono appena sopra la vetta più alta a schermo e salgono
   let base=stripY-10;for(const v of vis)base=Math.min(base,v.y-14);
-  const maxRows=Math.max(1,Math.floor((base-topY)/rowH));
-  ctx.font='700 16px "Barlow Condensed","Arial Narrow",sans-serif';
+  base=Math.max(base,topY+rowH);
+  const maxRows=Math.floor((base-topY)/rowH);
   for(const v of vis){
     if(placed.length>=40)break;
-    const w=Math.max(ctx.measureText(v.p.name).width,70)+12;
+    ctx.font='700 16px "Barlow Condensed","Arial Narrow",sans-serif';const w1=ctx.measureText(v.p.name).width;
+    ctx.font='500 12px Barlow,system-ui,sans-serif';const w2=ctx.measureText(sub(v.p)).width;
+    const w=Math.min(xMax-xMin,Math.max(w1,w2,70)+12);
+    const lx=Math.max(xMin+w/2,Math.min(xMax-w/2,v.x)); // etichetta spostata verso l'interno se serve
     let r=0,ok=false;
-    for(;r<maxRows;r++){const y=base-(r+1)*rowH;if(y+rowH>v.y-4)break;
-      if(!(rows[r]||[]).some(([a,b])=>v.x-w/2<b&&v.x+w/2>a)){ok=true;break}}
+    for(;r<maxRows;r++)if(!(rows[r]||[]).some(([a,b])=>lx-w/2<b&&lx+w/2>a)){ok=true;break}
     if(!ok)continue;
-    (rows[r]=rows[r]||[]).push([v.x-w/2,v.x+w/2]);placed.push({...v,w,y0:base-(r+1)*rowH});
+    (rows[r]=rows[r]||[]).push([lx-w/2,lx+w/2]);placed.push({...v,w,lx,y0:base-(r+1)*rowH});
   }
   S.placed=placed;
 
@@ -312,16 +367,17 @@ function draw(){
   for(const v of placed){
     const hot=focus&&v.p===focus.p;
     ctx.strokeStyle=hot?'#c8102e':'rgba(255,255,255,.9)';ctx.lineWidth=hot?2.5:1.2;
-    ctx.beginPath();ctx.moveTo(v.x,v.y0+rowH-6);ctx.lineTo(v.x,v.y);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(v.lx,v.y0+rowH-6);ctx.lineTo(v.x,v.y);ctx.stroke();
     ctx.fillStyle=hot?'#c8102e':'#fff';ctx.beginPath();ctx.arc(v.x,v.y,hot?4.5:3,0,7);ctx.fill();
     // cartello stile segnavia: barra rossa sopra il nome
-    ctx.fillStyle='#c8102e';ctx.fillRect(v.x-v.w/2+6,v.y0,v.w-12,3);
-    label(v.p.name,v.x,v.y0+19,'700 16px "Barlow Condensed","Arial Narrow",sans-serif','#fff');
-    label(Math.round(v.p.ele)+' m · '+km(v.p.d),v.x,v.y0+32,'500 12px Barlow,system-ui,sans-serif','rgba(255,255,255,.85)');
+    ctx.fillStyle='#c8102e';ctx.fillRect(v.lx-v.w/2+6,v.y0,v.w-12,3);
+    label(v.p.name,v.lx,v.y0+19,'700 16px "Barlow Condensed","Arial Narrow",sans-serif','#fff');
+    label(sub(v.p),v.lx,v.y0+32,'500 12px Barlow,system-ui,sans-serif','rgba(255,255,255,.85)');
   }
   drawStrip(W,head,hf,xOf,stripY);
   updateInfo(focus,head);
 }
+function sub(p){return Math.round(p.ele)+' m · '+km(p.d)}
 function label(s,x,y,font,fill){ctx.font=font;ctx.textAlign='center';ctx.lineJoin='round';
   ctx.lineWidth=3.5;ctx.strokeStyle='rgba(10,16,24,.8)';ctx.strokeText(s,x,y);ctx.fillStyle=fill;ctx.fillText(s,x,y)}
 
@@ -367,9 +423,10 @@ function loop(){draw();requestAnimationFrame(loop)}
 
 /* ---------- interazione ---------- */
 let drag=null;
-cv.addEventListener('pointerdown',e=>{drag={x:e.clientX,h:S.heading??0,moved:false};cv.setPointerCapture(e.pointerId)});
+cv.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,h:S.heading??0,moved:false};cv.setPointerCapture(e.pointerId)});
 cv.addEventListener('pointermove',e=>{if(!drag)return;const dx=e.clientX-drag.x;if(Math.abs(dx)>6)drag.moved=true;
-  if(S.manual&&drag.moved){S.heading=((drag.h-dx/innerWidth*S.hf)%360+360)%360}});
+  if(S.manual&&drag.moved&&S.tf){const a=-S.tf.r*toR,fx=dx*Math.cos(a)-(e.clientY-drag.y)*Math.sin(a);
+    S.heading=((drag.h-fx/S.tf.W*S.hf)%360+360)%360}});
 cv.addEventListener('pointerup',e=>{if(drag&&!drag.moved)pick(e.clientX,e.clientY);drag=null});
 function pick(sx,sy){
   const t=S.tf;if(!t)return;
@@ -378,7 +435,7 @@ function pick(sx,sy){
   if(S.cal===2){calibrate(x,y);return}
   let best=null,bd=1e9;
   for(const v of S.placed){
-    const inLabel=Math.abs(x-v.x)<v.w/2&&y>=v.y0-4&&y<=v.y0+38;
+    const inLabel=Math.abs(x-v.lx)<v.w/2&&y>=v.y0-4&&y<=v.y0+38;
     const d=inLabel?0:Math.hypot(x-v.x,y-v.y);
     if(d<bd&&(inLabel||d<32)){bd=d;best=v}
   }
@@ -393,7 +450,9 @@ function calibrate(x,y){
   const P=S.proj,p=S.calPeak;S.cal=0;$('#calBtn').classList.remove('on');
   let dt,el=null;
   if(P.low)dt=(x-P.W/2)/P.ppd;
-  else{dt=Math.atan((x-P.W/2)/(P.W/2)*P.tH)*toD;el=Math.atan((P.H/2-y)/(P.H/2)*P.tV)*toD}
+  else{ // annulla il rollio residuo, poi converte i pixel in angoli rispetto all'asse della fotocamera
+    const a=-P.rr*toR,dx=x-P.W/2,dy=y-P.H/2,ux=dx*Math.cos(a)-dy*Math.sin(a),uy=dx*Math.sin(a)+dy*Math.cos(a);
+    dt=Math.atan(ux/P.F)*toD;el=Math.atan(-uy/P.F)*toD}
   cfg.offset=Math.round(angDiff(cfg.offset+angDiff(p.b-dt,P.head),0));
   if(el!=null)cfg.offsetV=Math.max(-15,Math.min(15,Math.round((cfg.offsetV+(p.el-el)-P.pitch)*2)/2));
   save('vetta-cfg',cfg);syncSettings();
@@ -414,11 +473,11 @@ setInterval(()=>{
 /* ---------- impostazioni ---------- */
 function bindSettings(){
   const r=$('#radius'),f=$('#fov'),o=$('#offset'),ov=$('#offsetV'),oc=$('#occl'),mn=$('#manual');
-  r.value=cfg.radius;f.value=cfg.fov;o.value=cfg.offset;ov.value=cfg.offsetV;oc.checked=cfg.occl;
-  const out=window.syncSettings=()=>{o.value=cfg.offset;ov.value=cfg.offsetV;$('#fovO').textContent=cfg.fov+'°';$('#offsetO').textContent=(cfg.offset>0?'+':'')+cfg.offset+'°';
+  r.value=cfg.radius;f.value=cfg.camFov;o.value=cfg.offset;ov.value=cfg.offsetV;oc.checked=cfg.occl;
+  const out=window.syncSettings=()=>{o.value=cfg.offset;ov.value=cfg.offsetV;$('#fovO').textContent=cfg.camFov+'°';$('#offsetO').textContent=(cfg.offset>0?'+':'')+cfg.offset+'°';
     $('#offsetVO').textContent=(cfg.offsetV>0?'+':'')+cfg.offsetV+'°'};out();
   r.onchange=()=>{cfg.radius=+r.value;save('vetta-cfg',cfg);if(S.lat!=null){S.raw=null;loadPeaks()}};
-  f.oninput=()=>{cfg.fov=+f.value;out();save('vetta-cfg',cfg)};
+  f.oninput=()=>{cfg.camFov=+f.value;out();save('vetta-cfg',cfg)};
   o.oninput=()=>{cfg.offset=+o.value;out();save('vetta-cfg',cfg)};
   ov.oninput=()=>{cfg.offsetV=+ov.value;out();save('vetta-cfg',cfg)};
   oc.onchange=()=>{cfg.occl=oc.checked;save('vetta-cfg',cfg);recompute()};
