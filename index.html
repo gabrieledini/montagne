@@ -115,22 +115,21 @@ button,select{font:inherit;color:inherit}
 const $=s=>document.querySelector(s);
 const toR=Math.PI/180,toD=180/Math.PI,EARTH=6371000,REFR=0.13,SLOPE=0.4;
 const OVERPASS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
-// Alpi Apuane incorporate: [lat, lon, nome, quota] — disponibili subito, senza rete
+// Alpi Apuane incorporate: [lat, lon, nome, quota] — disponibili subito, senza rete.
+// Coordinate da Wikidata/Wikipedia, verificate sul modello del terreno (dicembre 2026).
 const APUANE=[
-[44.1342,10.2181,'Monte Pisanino',1946],[44.1133,10.2275,'Monte Cavallo',1895],
-[44.0977,10.2461,'Monte Tambura',1891],[44.0347,10.3233,'Pania della Croce',1858],
-[44.1408,10.1797,'Monte Grondilice',1805],[44.1272,10.1889,'Monte Contrario',1789],
-[44.1556,10.1625,'Pizzo d’Uccello',1781],[44.0806,10.2892,'Monte Sumbra',1765],
-[44.1317,10.1219,'Monte Sagro',1753],[44.0983,10.2161,'Monte Alto di Sella',1723],
-[44.0300,10.3194,'Pizzo delle Saette',1720],[44.0864,10.2519,'Monte Fiocca',1711],
-[44.0425,10.3378,'Pania Secca',1709],[44.1100,10.2453,'Roccandagia',1700],
-[44.0381,10.2947,'Monte Corchia',1677],[44.0522,10.2569,'Monte Altissimo',1589],
-[44.0678,10.2853,'Monte Freddone',1487],[44.1556,10.1078,'Monte Borla',1469],
-[43.9922,10.3447,'Monte Matanna',1317],[43.9775,10.3561,'Monte Croce',1314],
-[43.9997,10.3397,'Monte Nona',1297],[43.9403,10.3547,'Monte Piglione',1233],
-[44.0003,10.3264,'Monte Forato',1223],[43.9506,10.3214,'Monte Prana',1220],
-[44.0119,10.3300,'Monte Procinto',1177],[43.9925,10.2958,'Monte Gabberi',1109],
-[44.0658,10.1031,'Monte Brugiana',974]
+[44.1336,10.2144,'Monte Pisanino',1946],[44.1178,10.2157,'Monte Cavallo',1895],
+[44.1072,10.2282,'Monte Tambura',1895],[44.0367,10.3236,'Pania della Croce',1858],
+[44.1215,10.1917,'Monte Grondilice',1809],[44.1183,10.2069,'Monte Contrario',1789],
+[44.1392,10.1828,'Pizzo d’Uccello',1781],[44.0781,10.2750,'Monte Sumbra',1765],
+[44.1154,10.1592,'Monte Sagro',1753],[44.1049,10.2368,'Monte Alto di Sella',1723],
+[44.0422,10.3198,'Pizzo delle Saette',1720],[44.0428,10.3463,'Pania Secca',1711],
+[44.1158,10.2435,'Roccandagia',1700],[44.0357,10.2940,'Monte Corchia',1677],
+[44.0522,10.2343,'Monte Altissimo',1589],[44.1184,10.1377,'Monte Borla',1470],
+[43.9839,10.3360,'Monte Matanna',1317],[43.9951,10.3391,'Monte Nona',1297],
+[43.9715,10.3710,'Monte Piglione',1231],[44.0142,10.3353,'Monte Forato',1230],
+[43.9527,10.3554,'Monte Prana',1218],[43.9975,10.3349,'Monte Procinto',1177],
+[43.9667,10.2946,'Monte Gabberi',1108],[44.0670,10.1410,'Monte Brugiana',960]
 ];
 // margini occupati (coordinate della pagina): intestazione, riquadro in basso, notch laterali
 let L={hdr:60,ftr:80,sl:0,sr:0};
@@ -449,18 +448,22 @@ function draw(){
   for(const p of S.peaks){const dt=angDiff(p.b,head);if(Math.abs(dt)>hf/2+30)continue;
     const pt=proj(dt,p.el);if(!pt)continue;const [x,y]=pt;
     if(x<xMin||x>xMax||y<topY||y>stripY)continue;vis.push({p,dt,x,y})}
-  vis.sort((a,b)=>b.p.ele-a.p.ele);
+  // priorità delle etichette: quanto la vetta appare alta da qui (le vicine svettano), più un peso
+  // per la quota (1000 m valgono 2°); la vetta al centro e quella selezionata vengono prima di tutte
+  const score=v=>v.p.el+v.p.ele/500+(v.p===S.sel?1e3:0)+(Math.abs(v.dt)<2?500:0);
+  vis.sort((a,b)=>score(b)-score(a));
 
   // posizionamento etichette su righe senza sovrapposizioni, sempre dentro lo schermo
-  const rowH=38,rows=[],placed=[];
   // le righe partono appena sopra la vetta più alta a schermo e salgono
   let base=stripY-10;for(const v of vis)base=Math.min(base,v.y-14);
+  // poco spazio (tipico in orizzontale): etichette compatte con il solo nome, così ci stanno più righe
+  const compact=(Math.max(base,topY+38)-topY)/38<4,rowH=compact?24:38,rows=[],placed=[];
   base=Math.max(base,topY+rowH);
   const maxRows=Math.floor((base-topY)/rowH);
   for(const v of vis){
     if(placed.length>=40)break;
     ctx.font='700 16px "Barlow Condensed","Arial Narrow",sans-serif';const w1=ctx.measureText(v.p.name).width;
-    ctx.font='500 12px Barlow,system-ui,sans-serif';const w2=ctx.measureText(sub(v.p)).width;
+    ctx.font='500 12px Barlow,system-ui,sans-serif';const w2=compact?0:ctx.measureText(sub(v.p)).width;
     const w=Math.min(xMax-xMin,Math.max(w1,w2,70)+12);
     const lx=Math.max(xMin+w/2,Math.min(xMax-w/2,v.x)); // etichetta spostata verso l'interno se serve
     let r=0,ok=false;
@@ -468,7 +471,13 @@ function draw(){
     if(!ok)continue;
     (rows[r]=rows[r]||[]).push([lx-w/2,lx+w/2]);placed.push({...v,w,lx,y0:base-(r+1)*rowH});
   }
-  S.placed=placed;
+  S.placed=placed;S.vis=vis;
+  // vette visibili rimaste senza etichetta per mancanza di spazio: pallino piccolo, toccabile
+  const lab=new Set(placed.map(v=>v.p));
+  for(const v of vis)if(!lab.has(v.p)){
+    ctx.fillStyle='rgba(10,16,24,.7)';ctx.beginPath();ctx.arc(v.x,v.y,3.5,0,7);ctx.fill();
+    ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(v.x,v.y,2.2,0,7);ctx.fill();
+  }
 
   // vetta al centro
   let center=null;for(const v of vis)if(Math.abs(v.dt)<4&&(!center||Math.abs(v.dt)<Math.abs(center.dt)))center=v;
@@ -477,13 +486,14 @@ function draw(){
   for(const v of placed){
     const hot=focus&&v.p===focus.p;
     ctx.strokeStyle=hot?'#c8102e':'rgba(255,255,255,.9)';ctx.lineWidth=hot?2.5:1.2;
-    ctx.beginPath();ctx.moveTo(v.lx,v.y0+rowH-6);ctx.lineTo(v.x,v.y);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(v.lx,v.y0+(compact?rowH:rowH-6));ctx.lineTo(v.x,v.y);ctx.stroke();
     ctx.fillStyle=hot?'#c8102e':'#fff';ctx.beginPath();ctx.arc(v.x,v.y,hot?4.5:3,0,7);ctx.fill();
     // cartello stile segnavia: barra rossa sopra il nome
     ctx.fillStyle='#c8102e';ctx.fillRect(v.lx-v.w/2+6,v.y0,v.w-12,3);
     label(v.p.name,v.lx,v.y0+19,'700 16px "Barlow Condensed","Arial Narrow",sans-serif','#fff');
-    label(sub(v.p),v.lx,v.y0+32,'500 12px Barlow,system-ui,sans-serif','rgba(255,255,255,.85)');
+    if(!compact)label(sub(v.p),v.lx,v.y0+32,'500 12px Barlow,system-ui,sans-serif','rgba(255,255,255,.85)');
   }
+  S.rowH=rowH;
   drawStrip(W,head,hf,xOf,stripY);
   updateInfo(focus,head);
 }
@@ -555,10 +565,11 @@ function pick(sx,sy){
   if(S.cal===2){calibrate(x,y);return}
   let best=null,bd=1e9;
   for(const v of S.placed){
-    const inLabel=Math.abs(x-v.lx)<v.w/2&&y>=v.y0-4&&y<=v.y0+38;
+    const inLabel=Math.abs(x-v.lx)<v.w/2&&y>=v.y0-4&&y<=v.y0+(S.rowH||38);
     const d=inLabel?0:Math.hypot(x-v.x,y-v.y);
     if(d<bd&&(inLabel||d<32)){bd=d;best=v}
   }
+  if(!best)for(const v of S.vis||[]){const d=Math.hypot(x-v.x,y-v.y);if(d<bd&&d<24){bd=d;best=v}}
   if(S.cal===1){
     if(!best){toast('Tocca il nome di un monte che riconosci');return}
     S.cal=2;S.calPeak=best.p;S.sel=best.p;toast('Ora tocca la vera cima di '+best.p.name+' nell’immagine');return;
